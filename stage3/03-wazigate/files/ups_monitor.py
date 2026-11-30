@@ -210,16 +210,16 @@ RESUME_ACTION = _env_str("RESUME_ACTION", "containers").lower()
 # when a read-only remount fails.
 # Never allow this service into the list: stopping it during standby would
 # leave nothing running to notice mains coming back.
-# Listed in STOP order: application, then database, then container runtime.
-# Resume starts them in reverse, so the runtime and the database are back
-# before the application that needs them.
+# Listed in STOP order: application, then container runtime. Resume starts
+# them in reverse, so the runtime is back before the application that needs it.
 #
-# mongod matters most here. Its WiredTiger journal and lock files are open for
-# writing at all times, so a hard cut leaves the database replaying its journal
-# on the next start. A clean stop writes a final checkpoint instead.
+# mongod is not listed: it runs as the wazigate-mongo container and is stopped
+# by the "docker-compose down" that runs before these units, which gives
+# WiredTiger a clean SIGTERM and a final checkpoint. Keep this default in sync
+# with QUIESCE_UNITS in ups_monitor.service, which overrides it.
 QUIESCE_UNITS = [_u for _u in _env_str(
     "QUIESCE_UNITS",
-    "wazigate.service mongod.service docker.socket docker.service containerd").split()
+    "wazigate.service docker.socket docker.service containerd").split()
     if "ups_monitor" not in _u and "ups-monitor" not in _u]
 # If the read-only remount fails, freeze the filesystem instead. A freeze
 # ignores open handles, so it works where the remount cannot.

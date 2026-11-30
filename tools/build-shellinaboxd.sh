@@ -89,8 +89,29 @@ export CFLAGS="-O2 -g0 \
 	-Wno-incompatible-pointer-types \
 	-Wno-discarded-qualifiers"
 
+# shellinabox does not link PAM, it dlopen()s it at runtime by the names
+# "libpam.so" and "libpam_misc.so" (shellinabox/launcher.c). Those unversioned
+# names are development symlinks that exist only with libpam0g-dev installed;
+# a gateway has just libpam0g, i.e. libpam.so.0 and libpam_misc.so.0. The
+# daemon then logs
+#   Failed to load PAM support. Could not find "pam_acct_mgmt"!
+#   Cannot look up user id "AUTH"!
+# and aborts, because "-s /:AUTH:..." needs PAM. Debian's own package patched
+# the same names. Point them at the runtime sonames.
+#
+# --disable-runtime-loading is NOT an alternative: it also turns the SSL calls
+# in libhttp/httpconnection.c into direct calls, which --disable-ssl leaves
+# unresolved ("undefined reference to SSL_write").
+if [ "$(grep -c '"libpam\.so"\|"libpam_misc\.so"' shellinabox/launcher.c)" -eq 0 ]; then
+	echo "ERROR: the PAM library names are not where this patch expects them." >&2
+	echo "shellinabox $SHELLINABOX_VERSION differs from 2.20; re-check shellinabox/launcher.c." >&2
+	exit 1
+fi
+sed -i -e 's|"libpam\.so"|"libpam.so.0"|g' \
+	-e 's|"libpam_misc\.so"|"libpam_misc.so.0"|g' shellinabox/launcher.c
+
 autoreconf -fi
-./configure --disable-ssl --disable-debug
+./configure --disable-ssl
 make -j"$(nproc)"
 
 strip shellinaboxd
@@ -109,6 +130,28 @@ if ldd /out/shellinaboxd | grep -qi 'not found'; then
 	echo "ERROR: the binary has unresolved libraries on trixie itself." >&2
 	exit 1
 fi
+PAM_NAMES="$(grep -aoE 'libpam(_misc)?\.so[.0-9]*' /out/shellinaboxd | sort -u | tr '\n' ' ')"
+if [ "$PAM_NAMES" != "libpam.so.0 libpam_misc.so.0 " ]; then
+	echo "ERROR: the binary loads PAM as '$PAM_NAMES', expected libpam.so.0 and libpam_misc.so.0." >&2
+	exit 1
+fi
+
+# Start it the way the gateway does, with the development symlinks removed so
+# the container looks like a gateway (libpam0g only). Still running after a few
+# seconds means PAM loaded and AUTH was accepted; the old failure aborted at
+# once with exit 1.
+rm -f /usr/lib/*/libpam.so /usr/lib/*/libpam_misc.so
+set +e
+timeout 5 ./shellinaboxd -t -d --disable-ssl-menu -p 4299 -s /:AUTH:HOME:/bin/bash >/out/starttest.log 2>&1
+rc=$?
+set -e
+cat /out/starttest.log
+rm -f /out/starttest.log
+if [ "$rc" -ne 124 ]; then
+	echo "ERROR: shellinaboxd exited with $rc instead of running; see the log above." >&2
+	exit 1
+fi
+echo "Start test passed: shellinaboxd kept running with AUTH."
 BUILD
 
 if [ ! -s "$OUT_DIR/shellinaboxd" ]; then
