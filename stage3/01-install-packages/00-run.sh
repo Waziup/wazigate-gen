@@ -10,6 +10,9 @@ apt-get update
 # Install pip and the build dependencies
 apt-get install -y python3-pip python3-setuptools
 
-# Install smbus2 via pip (the most reliable way to get that specific library)
-pip3 install smbus2 || pip3 install --break-system-packages smbus2
+# Install smbus2 via pip (the most reliable way to get that specific library).
+# --no-cache-dir: pip's download cache lives in \$HOME/.cache/pip and would only
+# take space in the image. Before on_chroot set HOME=/root, that HOME was the
+# build user's (/home/jenkins), which left a root-owned /home/jenkins behind.
+pip3 install --no-cache-dir smbus2 || pip3 install --no-cache-dir --break-system-packages smbus2
 CHROOT

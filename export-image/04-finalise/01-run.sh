@@ -12,6 +12,16 @@ if hash hardlink 2>/dev/null; then
 fi
 EOF
 
+# /home may only hold the gateway user. Anything else comes from a build step
+# that wrote to the build machine's HOME inside the chroot (as pip's cache did
+# with /home/jenkins), which no build log shows.
+STRAY_HOMES="$(find "${ROOTFS_DIR}/home" -mindepth 1 -maxdepth 1 ! -name "${FIRST_USER_NAME}" -printf '%f ')"
+if [ -n "${STRAY_HOMES}" ]; then
+	echo "ERROR: unexpected entries in /home of the image: ${STRAY_HOMES}" >&2
+	find "${ROOTFS_DIR}/home" -mindepth 1 -maxdepth 3 ! -path "${ROOTFS_DIR}/home/${FIRST_USER_NAME}*" >&2
+	exit 1
+fi
+
 if [ -d "${ROOTFS_DIR}/home/${FIRST_USER_NAME}/.config" ]; then
 	chmod 700 "${ROOTFS_DIR}/home/${FIRST_USER_NAME}/.config"
 fi

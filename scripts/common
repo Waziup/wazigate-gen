@@ -114,7 +114,10 @@ on_chroot() {
 		mount --bind /sys "${ROOTFS_DIR}/sys"
 	fi
 
-	capsh --drop=cap_setfcap "--chroot=${ROOTFS_DIR}/" -- -e "$@"
+	# HOME=/root: Jenkins runs "sudo -E ./build.sh", which keeps the build
+	# user's HOME (/home/jenkins). Anything in the chroot that writes to $HOME
+	# (pip's cache did) would otherwise create that directory in the image.
+	HOME=/root capsh --drop=cap_setfcap "--chroot=${ROOTFS_DIR}/" -- -e "$@"
 }
 export -f on_chroot
 

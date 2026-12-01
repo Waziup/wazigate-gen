@@ -21,8 +21,9 @@ get_active_vpn() {
     nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2=="vpn" || $2=="wireguard" {print $1}' | grep "^${VPN_PREFIX}" | head -n 1
 }
 
-vpn_tunnel_healthy() {
-    ip link show tun0 >/dev/null 2>&1 && ping -I tun0 -c 1 -W 3 8.8.8.8 >/dev/null 2>&1
+# Local check only, no traffic: does the tunnel device exist?
+vpn_tunnel_up() {
+    ip link show tun0 >/dev/null 2>&1
 }
 
 get_online_interface() {
@@ -103,23 +104,31 @@ connect_or_restart_vpn() {
     return 1
 }
 
+# Check the VPN first, with local commands only. While it is up this script
+# sends nothing: OpenVPN's own keepalive (ping=10, ping-restart=60, set by
+# wazigate-system) already notices a dead tunnel and rebuilds it. A ping of our
+# own through the tunnel every minute would only add GSM traffic, and a ping to
+# 8.8.8.8 through tun0 fails whenever the VPN server does not forward internet
+# traffic, which would restart a working VPN every minute.
+ACTIVE_VPN=$(get_active_vpn)
+
+if [ -n "$ACTIVE_VPN" ] && vpn_tunnel_up; then
+    [ "$TRIGGER" != "systemd-timer" ] && log "VPN '$ACTIVE_VPN' is up."
+    exit 0
+fi
+
+# Only from here on is the VPN down (or active without a tunnel device), so
+# only now is an uplink with internet looked for, by ping.
 ONLINE_IFACE=$(get_online_interface)
 if [ -z "$ONLINE_IFACE" ]; then
     [ "$TRIGGER" != "systemd-timer" ] && log "No interface currently has internet access."
     exit 0
 fi
 
-ACTIVE_VPN=$(get_active_vpn)
-
 if [ -n "$ACTIVE_VPN" ]; then
-    if vpn_tunnel_healthy; then
-        [ "$TRIGGER" != "systemd-timer" ] && log "VPN '$ACTIVE_VPN' is healthy (uplink: $ONLINE_IFACE)."
-        exit 0
-    else
-        log "Internet is available on '$ONLINE_IFACE', but VPN '$ACTIVE_VPN' is dead. Reconnecting..."
-        connect_or_restart_vpn "$ACTIVE_VPN" "true"
-        exit 0
-    fi
+    log "VPN '$ACTIVE_VPN' is active but tun0 is missing. Reconnecting via '$ONLINE_IFACE'..."
+    connect_or_restart_vpn "$ACTIVE_VPN" "true"
+    exit 0
 fi
 
 log "Internet confirmed on '$ONLINE_IFACE' and no VPN is active. Fetching VPN name..."
