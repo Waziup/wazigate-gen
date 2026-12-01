@@ -88,6 +88,25 @@ install -m 644 files/log2ram.conf "$ROOTFS_DIR/etc/"
 # Show text-ui on login
 echo -e "# Add wazi-config on startup:\nsudo wazi-config" >> "$ROOTFS_DIR/home/$FIRST_USER_NAME/.profile"
 
+# Up to bullseye raspberrypi-sys-mods shipped /etc/sudoers.d/010_pi-nopasswd,
+# Trixie no longer does, and every login asked for the password a second time.
+# - NOPASSWD for wazi-config only: the login starts it straight away again,
+#   every other sudo still asks.
+# - timestamp_type=global: the cached sudo password is shared by all of this
+#   user's sessions instead of being per terminal (Debian's default), so a
+#   second SSH login or shellinabox tab within the timeout does not ask again.
+# - timestamp_timeout: minutes the password stays cached (sudo default 15).
+cat > "$ROOTFS_DIR/etc/sudoers.d/020_wazigate" <<EOF
+Defaults:$FIRST_USER_NAME timestamp_type=global
+Defaults:$FIRST_USER_NAME timestamp_timeout=15
+$FIRST_USER_NAME ALL=(root) NOPASSWD: /usr/bin/wazi-config
+EOF
+chmod 440 "$ROOTFS_DIR/etc/sudoers.d/020_wazigate"
+# A syntax error in sudoers.d disables sudo entirely, so fail the build instead.
+on_chroot <<EOF
+visudo -cf /etc/sudoers.d/020_wazigate
+EOF
+
 # shellinaboxd is built from source with --disable-ssl (tools/build-shellinaboxd.sh),
 # so it links no OpenSSL at all. The 2023 binary linked libssl1.1 and could not
 # start on trixie. These are the runtime libraries it does link -- the -dev
