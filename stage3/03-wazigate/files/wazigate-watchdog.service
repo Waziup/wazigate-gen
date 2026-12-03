@@ -1,5 +1,5 @@
 [Unit]
-Description=WaziGate watchdog (recover failed wazigate.service and broken containers)
+Description=WaziGate watchdog check
 After=docker.service wazigate.service
 
 [Service]

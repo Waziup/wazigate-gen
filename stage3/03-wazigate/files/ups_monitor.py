@@ -17,17 +17,21 @@ ended in a hard power cut. The cause was two mismatched cells (3.2 V and
 3.55 V): the weak one tripped the pack protection while the pack total still
 looked healthy.
 
-With a MATCHED pair installed, SHUTDOWN_VOLTAGE defaults to 6.50 V, i.e.
-3.25 V per cell. That sits above the ~3.0 V/cell point below which a Li-ion
-cell has only 2-3% of its capacity left and starts losing cycle life, with
-margin for the voltage sag the Pi load causes. HARD_FLOOR_VOLTAGE is 6.20 V
-(3.10 V/cell) as a genuine last resort.
+SHUTDOWN_VOLTAGE therefore defaults to 7.00 V, i.e. 3.50 V per cell, with
+roughly 10-15% of the capacity left. The pack voltage is only the SUM of the
+cells: 6.50 V (3.25 V/cell) is safe only while both cells stay equal. Once
+they drift apart, or one loses capacity with age, the weak cell reaches the
+~3.0 V protection point while the pack still reads well above 6.50 V, and
+the HAT cuts the power before the graceful shutdown fires. 7.00 V leaves
+~0.5 V per cell of headroom above that point for imbalance and for the sag
+the Pi load causes. HARD_FLOOR_VOLTAGE is 6.80 V (3.40 V/cell) as the last
+resort.
 
 Confirm against a real outage. For that one run, set TRACE_DIR and a short
 WARN_LOG_INTERVAL to record a high-resolution discharge curve; leave both off
 in normal operation, because writing a row every few seconds is needless SD
-card wear. If the board browns out above 6.50 V, raise the threshold - do not
-lower it below 6.40 V for a 2S pack.
+card wear. If the board browns out above 7.00 V, raise the threshold - do not
+lower it below 6.80 V for a 2S pack.
 
 Why STANDBY instead of poweroff (ON_TRIP)
 -----------------------------------------
@@ -70,6 +74,15 @@ Design rules for the critical path
 * A RISING voltage must never shut the gateway down. If the battery is
   charging then mains is present, and powering off would leave the device off
   until somebody physically visits it - worse than losing the page cache.
+* A CHARGING battery must never shut the gateway down either, and it ends a
+  standby. The battery current (INA219 shunt voltage) answers "is mains
+  present?" directly; the voltage trend is the fallback when the current
+  cannot be read. The trend alone is not enough: on the flat middle of the
+  Li-ion curve a charging pack rises by less than one 4 mV step in two
+  minutes (2026-12-03: +0.004 V in 120 s at +12 mV shunt), looked "not
+  rising", and the gateway went into standby right after booting on mains.
+* A standby must survive a restart of this service: a new instance takes it
+  over (marker in /run) instead of forgetting the stopped stack.
 * Log lines carry a syslog priority prefix, so journald records real levels
   instead of filing everything as info. Beyond making journalctl -p useful,
   journald flushes CRIT and above to disk immediately rather than within
@@ -152,9 +165,9 @@ REG_SHUNT = 0x01
 REG_BUS   = 0x02
 
 # Trip levels
-SHUTDOWN_VOLTAGE   = _env_float("SHUTDOWN_VOLTAGE", 6.50)
-HARD_FLOOR_VOLTAGE = _env_float("HARD_FLOOR_VOLTAGE", 6.20)
-WARN_VOLTAGE       = _env_float("WARN_VOLTAGE", 7.00)
+SHUTDOWN_VOLTAGE   = _env_float("SHUTDOWN_VOLTAGE", 7.00)
+HARD_FLOOR_VOLTAGE = _env_float("HARD_FLOOR_VOLTAGE", 6.80)
+WARN_VOLTAGE       = _env_float("WARN_VOLTAGE", 7.40)
 
 # Readings outside this window are treated as bus glitches, not as a flat
 # battery. Without this a corrupted read of 0.00 V would trigger a shutdown.
@@ -175,6 +188,27 @@ RISE_EPSILON   = _env_float("RISE_EPSILON", 0.010)
 # This board has no RTC: at boot the clock is restored stale and NTP steps it
 # once the network is up. Steps larger than this get flagged in the trace.
 CLOCK_STEP_TOLERANCE = _env_float("CLOCK_STEP_TOLERANCE", 60.0)
+
+# Battery current, from the INA219 shunt voltage: the primary "is mains
+# present?" signal. On the Waveshare UPS HAT the shunt sits in the battery
+# path, so it reads the net current of charger minus Pi load. Measured on this
+# HAT: -5.9 to -6.9 mV on battery (2026-12-02), +10.5 to +13.2 mV on mains
+# with an empty pack (2026-12-03). With its 0.01 ohm shunt that is about
+# -0.6 A and +1.1 A.
+USE_SHUNT = _env_bool("USE_SHUNT", True)
+# 1 when charging reads positive (Waveshare UPS HAT), -1 for a HAT that wires
+# the shunt the other way round.
+SHUNT_CHARGE_SIGN = -1 if _env_float("SHUNT_CHARGE_SIGN", 1.0) < 0 else 1
+# The median shunt voltage over TREND_WINDOW at or above +CHARGE_SHUNT_MV
+# counts as charging, at or below -CHARGE_SHUNT_MV as discharging. 2 mV is
+# 0.2 A, well clear of both measured states and of the INA219 noise.
+CHARGE_SHUNT_MV   = _env_float("CHARGE_SHUNT_MV", 2.0)
+SHUNT_MIN_SAMPLES = _env_int("SHUNT_MIN_SAMPLES", 3)
+# Mains present but the charger cannot carry the full load (net discharge once
+# the stack runs) would make standby bounce: resume on charging, discharge
+# under load, standby again. A standby entered within FLAP_WINDOW seconds of a
+# resume therefore also waits for RESUME_VOLTAGE before the next resume.
+FLAP_WINDOW = _env_float("FLAP_WINDOW", 900.0)
 
 # Sensor failure handling. "exit" leaves the gateway running WITHOUT battery
 # protection and lets systemd restart us (the failure stays visible in
@@ -199,7 +233,7 @@ REMOUNT_RO = _env_bool("REMOUNT_RO", True)
 # Leave standby above this voltage. Keep it clearly above SHUTDOWN_VOLTAGE:
 # dropping the container load alone makes the pack rebound by ~0.1 V, and that
 # must not be mistaken for mains coming back.
-RESUME_VOLTAGE      = _env_float("RESUME_VOLTAGE", 6.90)
+RESUME_VOLTAGE      = _env_float("RESUME_VOLTAGE", 7.40)
 RESUME_TRIPS        = _env_int("RESUME_TRIPS", 3)
 STANDBY_MIN_SECONDS = _env_float("STANDBY_MIN_SECONDS", 120.0)
 # "containers" restarts the compose stack in place, "reboot" starts clean.
@@ -225,6 +259,13 @@ QUIESCE_UNITS = [_u for _u in _env_str(
 # ignores open handles, so it works where the remount cannot.
 FREEZE_FALLBACK = _env_bool("FREEZE_FALLBACK", True)
 FSFREEZE_BIN    = _env_str("FSFREEZE_BIN", "fsfreeze")
+# log2ram keeps /var/log in RAM and copies it to the SD card only once a day
+# and on a clean shutdown. A standby usually ends in the hard cut of the HAT
+# protection, which would lose every log since the last copy, including why
+# the gateway went into standby (2026-12-03: 09:22-11:34 lost). The standby
+# therefore writes the RAM logs to the SD card before the root goes
+# read-only. "none" disables it; skipped when the unit is not active.
+LOG2RAM_UNIT    = _env_str("LOG2RAM_UNIT", "log2ram.service")
 # At startup, undo a frozen or read-only root left behind by an instance that
 # died mid-standby. Without this the gateway stays wedged until someone
 # notices, which defeats the whole point of surviving unattended.
@@ -288,8 +329,9 @@ class Ina219:
     def shunt_mv(self):
         # Shunt voltage register: signed, 10 uV per LSB. Unlike the current
         # register this needs no calibration write, so it works on a HAT we
-        # have not configured. Logged for diagnostics only - the sign depends
-        # on how the HAT wires the shunt, which is not verified here.
+        # have not configured. On the Waveshare UPS HAT it reads positive
+        # while charging (see USE_SHUNT); SHUNT_CHARGE_SIGN flips it for a
+        # HAT wired the other way round.
         raw = self._read_be(REG_SHUNT)
         if raw >= 0x8000:
             raw -= 0x10000
@@ -327,6 +369,23 @@ def sample(sensor, reads=3):
         return None
     good.sort()
     return good[len(good) // 2]
+
+
+def charge_state(history):
+    """("charging" | "discharging" | "idle" | None, median mV) from the shunt
+    readings in `history` ((t, volts, shunt_mv) tuples). None means the
+    current is unknown (disabled, or too few readings): use the voltage."""
+    if not USE_SHUNT:
+        return None, None
+    values = sorted(SHUNT_CHARGE_SIGN * s for _, _, s in history if s is not None)
+    if len(values) < SHUNT_MIN_SAMPLES:
+        return None, None
+    median = values[len(values) // 2]
+    if median >= CHARGE_SHUNT_MV:
+        return "charging", median
+    if median <= -CHARGE_SHUNT_MV:
+        return "discharging", median
+    return "idle", median
 
 
 # --------------------------------------------------------------------------
@@ -537,6 +596,8 @@ _stop_requested = False
 _in_standby = False
 _standby_since = None
 _quiesce_state = "none"      # "none" | "ro" | "frozen"
+_last_resume = None          # monotonic time of the last leave_standby()
+_resume_needs_voltage = False  # set by the flap guard, see FLAP_WINDOW
 
 
 def interruptible_sleep(deadline):
@@ -702,9 +763,16 @@ def unquiesce(state):
 def enter_standby(reason, voltage):
     """Quiesce and keep watching. Never returns True: the process stays alive
     precisely so that it can notice mains coming back."""
-    global _in_standby, _standby_since, _quiesce_state
+    global _in_standby, _standby_since, _quiesce_state, _resume_needs_voltage
     if _in_standby:
         return False
+
+    if (_last_resume is not None
+            and time.monotonic() - _last_resume < FLAP_WINDOW):
+        _resume_needs_voltage = True
+        LOG.warning("Standby again %.0fs after resuming: the charger does not "
+                    "carry the full load. The next resume also waits for "
+                    "%.2f V.", time.monotonic() - _last_resume, RESUME_VOLTAGE)
 
     shown = "unknown" if voltage is None else "%.2f V" % voltage
     LOG.critical("ENTERING STANDBY: %s (battery %s)", reason, shown)
@@ -737,6 +805,10 @@ def enter_standby(reason, voltage):
     # blocks the remount and it would keep writing while we are quiesced.
     run(["journalctl", "--relinquish-var"], timeout=30)
 
+    # With the journal closed, copy the RAM logs (log2ram) to the SD card, or
+    # the hard cut that usually ends a standby loses them.
+    save_ram_logs()
+
     LOG.info("Syncing filesystems...")
     sync_disks()
 
@@ -744,18 +816,80 @@ def enter_standby(reason, voltage):
 
     _in_standby = True
     _standby_since = time.monotonic()
-    LOG.critical("STANDBY active. Resuming above %.2f V; otherwise the HAT cuts "
-                 "the rail and the gateway boots when mains returns.",
-                 RESUME_VOLTAGE)
+    LOG.critical("STANDBY active. Resuming %s; otherwise the HAT cuts the "
+                 "rail and the gateway boots when mains returns.",
+                 resume_condition())
     persist_logs()
     return False
 
 
-def leave_standby(voltage, shunt):
+def save_ram_logs():
+    """Write the log2ram RAM disk to the SD card (log2ram write). Best effort:
+    a failure must not stop the standby."""
+    if LOG2RAM_UNIT.lower() in ("none", "off", "false", "0"):
+        return
+    if not run(["systemctl", "is-active", "--quiet", LOG2RAM_UNIT],
+               timeout=10, quiet=True):
+        return
+    LOG.info("Writing the RAM logs to the SD card (%s)...", LOG2RAM_UNIT)
+    if run(["systemctl", "reload", LOG2RAM_UNIT], timeout=120):
+        LOG.info("RAM logs saved.")
+    else:
+        LOG.warning("Could not save the RAM logs - they are lost if the HAT "
+                    "cuts the power.")
+
+
+def resume_condition():
+    """Human-readable condition for leaving standby, for the log."""
+    if not USE_SHUNT:
+        return "above %.2f V and rising" % RESUME_VOLTAGE
+    if _resume_needs_voltage:
+        return ("once the battery charges (shunt >= +%.1f mV) and is above "
+                "%.2f V" % (CHARGE_SHUNT_MV, RESUME_VOLTAGE))
+    return ("once the battery charges (shunt >= +%.1f mV, mains back), or above "
+            "%.2f V and rising if the current cannot be read"
+            % (CHARGE_SHUNT_MV, RESUME_VOLTAGE))
+
+
+def adopt_standby():
+    """Take over a standby left behind by an earlier instance of this service
+    (restart, crash, update of this script).
+
+    Before, a new instance removed the marker and made the root writable, but
+    nothing restarted the units and containers the old one had stopped: the
+    gateway stayed down until someone started them by hand. Adopted, the
+    normal resume logic brings them back once mains is present, and on an
+    empty battery the stack is not started just to be stopped again."""
+    global _in_standby, _standby_since, _quiesce_state
+    try:
+        with open(STANDBY_MARKER) as handle:
+            reason = handle.read().strip()
+    except Exception:
+        reason = "unreadable"
+    LOG.warning("Standby marker found (%s) - taking over the standby of an "
+                "earlier instance.", reason)
+    # Thaw a frozen root: a frozen filesystem blocks every write, including
+    # those of this service, and cannot be detected cheaply. A read-only root
+    # stays read-only until the resume.
+    if FREEZE_FALLBACK and run([FSFREEZE_BIN, "-u", "/"], timeout=30, quiet=True):
+        LOG.warning("Root filesystem was frozen - thawed it; it stays "
+                    "writable for the rest of this standby.")
+    _quiesce_state = "ro" if root_is_ro() else "none"
+    _in_standby = True
+    _standby_since = time.monotonic()
+    LOG.critical("STANDBY active (taken over, root %s). Resuming %s.",
+                 "read-only" if _quiesce_state == "ro" else "writable",
+                 resume_condition())
+
+
+def leave_standby(voltage, shunt, why):
     """Mains is back. Returns True if the process should exit (reboot case)."""
     global _in_standby, _standby_since, _quiesce_state
-    LOG.critical("Mains is back (%.2f V, shunt %s mV) - leaving standby.",
-                 voltage, "n/a" if shunt is None else "%.2f" % shunt)
+    global _last_resume, _resume_needs_voltage
+    LOG.critical("Mains is back (%s; %.2f V, shunt %s mV) - leaving standby.",
+                 why, voltage, "n/a" if shunt is None else "%.2f" % shunt)
+    _last_resume = time.monotonic()
+    _resume_needs_voltage = False
 
     # Only undo what we actually did, and undo it before anything needs to
     # write: rebooting or starting units on a frozen root would just hang.
@@ -810,9 +944,11 @@ def main():
     root.setLevel(logging.INFO)
 
     LOG.info("UPS monitor starting: shutdown<%.2fV floor<%.2fV warn<%.2fV "
-             "check=%.0fs trips=%d dry_run=%s",
+             "resume>%.2fV check=%.0fs trips=%d current=%s dry_run=%s",
              SHUTDOWN_VOLTAGE, HARD_FLOOR_VOLTAGE, WARN_VOLTAGE,
-             CHECK_INTERVAL, TRIPS_TO_ACT, DRY_RUN)
+             RESUME_VOLTAGE, CHECK_INTERVAL, TRIPS_TO_ACT,
+             ("charging>=%+.1fmV" % CHARGE_SHUNT_MV) if USE_SHUNT else "off",
+             DRY_RUN)
 
     # Refuse to run with a threshold that could never fire - that is exactly
     # the bug that made the previous version useless.
@@ -841,12 +977,18 @@ def main():
         LOG.error("SENSOR_FAIL_ACTION=%r is not exit or shutdown, using exit.",
                   SENSOR_FAIL_ACTION)
 
-    # A marker from an instance that died mid-standby would silence the
-    # watchdog forever: this instance is not in standby, so remove it.
-    set_standby_marker(False)
-
-    if STARTUP_RECOVER:
-        startup_recover()
+    # A marker means an earlier instance stopped the stack and did not resume
+    # it (restart, crash, update of this script). Take that standby over so
+    # the resume logic restarts the stack once mains is present. Only with
+    # STARTUP_RECOVER off, or for the poweroff action, is it just cleared:
+    # left in place it would silence the watchdog forever.
+    if (STARTUP_RECOVER and ON_TRIP != "poweroff"
+            and os.path.exists(STANDBY_MARKER)):
+        adopt_standby()
+    else:
+        set_standby_marker(False)
+        if STARTUP_RECOVER:
+            startup_recover()
 
     def on_signal(signum, _frame):
         global _stop_requested
@@ -928,9 +1070,10 @@ def main():
                         return 1
             else:
                 read_errors = 0
-                history.append((now, voltage))
+                history.append((now, voltage, shunt))
                 while history and now - history[0][0] > TREND_WINDOW:
                     history.popleft()
+                current, current_mv = charge_state(history)
 
                 # Checking every CHECK_INTERVAL is cheap; logging every check
                 # is not. Log on state changes and on a slow cadence only.
@@ -954,21 +1097,33 @@ def main():
 
                 if _in_standby:
                     # Quiesced. The only question left is whether mains is
-                    # back, and that needs a sustained rise well above the
-                    # trip point - the rebound from dropping the container
-                    # load must not be mistaken for it.
-                    dwell = now - (_standby_since or now)
+                    # back. The battery current answers that directly: it
+                    # charges. Without a current reading it takes a sustained
+                    # rise well above the trip point - the rebound from
+                    # dropping the container load must not be mistaken for it.
+                    dwell = (0.0 if _standby_since is None
+                             else now - _standby_since)
                     span = now - history[0][0]
                     rise = voltage - history[0][1]
-                    if (dwell >= STANDBY_MIN_SECONDS
-                            and voltage >= RESUME_VOLTAGE
-                            and span >= TREND_MIN_SPAN
-                            and rise > RISE_EPSILON):
+                    if current is None:
+                        why = "above %.2f V and rising" % RESUME_VOLTAGE
+                        ready = (voltage >= RESUME_VOLTAGE
+                                 and span >= TREND_MIN_SPAN
+                                 and rise > RISE_EPSILON)
+                    elif _resume_needs_voltage:
+                        why = ("charging at %+.2f mV and above %.2f V"
+                               % (current_mv, RESUME_VOLTAGE))
+                        ready = (current == "charging"
+                                 and voltage >= RESUME_VOLTAGE)
+                    else:
+                        why = "battery charging at %+.2f mV" % (current_mv or 0)
+                        ready = current == "charging"
+                    if dwell >= STANDBY_MIN_SECONDS and ready:
                         resume_trips += 1
                     else:
                         resume_trips = 0
                     if resume_trips >= RESUME_TRIPS:
-                        if leave_standby(voltage, shunt):
+                        if leave_standby(voltage, shunt, why):
                             return 0
                         trips = 0
                         resume_trips = 0
@@ -981,7 +1136,19 @@ def main():
                     span = now - history[0][0]
                     rise = voltage - history[0][1]
 
-                    if voltage <= HARD_FLOOR_VOLTAGE and not (
+                    if current == "charging":
+                        # Current flows into the pack: mains is present,
+                        # whatever the voltage does. Below SHUTDOWN_VOLTAGE
+                        # that is an empty pack being charged (e.g. booted on
+                        # mains after an outage), not one running out.
+                        if now - last_charge_msg >= LOG_INTERVAL:
+                            LOG.warning("%.2f V is below %.2f V but the "
+                                        "battery is charging (shunt %+.2f mV) "
+                                        "- mains is present, not shutting "
+                                        "down.", voltage, SHUTDOWN_VOLTAGE,
+                                        current_mv)
+                            last_charge_msg = now
+                    elif voltage <= HARD_FLOOR_VOLTAGE and not (
                             span >= FLOOR_MIN_SPAN and rise > 0.0):
                         # At or below the floor and not climbing: act at once,
                         # skipping the full trend confirmation.
@@ -1017,8 +1184,10 @@ def main():
                             last_charge_msg = now
                     else:
                         if act_on_trip("battery below %.2f V on %d consecutive "
-                                    "checks (%+.3f V over %.0fs)"
-                                    % (SHUTDOWN_VOLTAGE, trips, rise, span),
+                                    "checks (%+.3f V over %.0fs, current %s)"
+                                    % (SHUTDOWN_VOLTAGE, trips, rise, span,
+                                       "unknown" if current is None else
+                                       "%s %+.2f mV" % (current, current_mv)),
                                     voltage):
                             return 0
 

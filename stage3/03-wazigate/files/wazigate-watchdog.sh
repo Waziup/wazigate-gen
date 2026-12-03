@@ -63,7 +63,10 @@ fi
 
 # The UPS monitor stopped the stack on purpose (power outage: services stopped,
 # root read-only or frozen). Restarting or rebooting now would defeat that.
+# The fail count goes too: a check that raced the start of the standby must
+# not count against the stack once the standby ends.
 if [ -e "$UPS_STANDBY_MARKER" ]; then
+  rm -f "$FAIL_FILE"
   exit 0
 fi
 
@@ -111,14 +114,24 @@ if [ "$docker_ok" == "1" ] && cd "$WAZIGATE_DIR"; then
       if [ "$status" != "running" ] && [ -n "$err" ]; then
         problems+=("container ${name#/} could not be started: $err")
       fi
+    # A container removed between "ps" and "inspect" is reported as missing
+    # below; docker's "no such object" for it is just noise.
     done < <(timeout 60 docker inspect -f \
-      '{{index .Config.Labels "com.docker.compose.service"}}|{{.Name}}|{{.State.Status}}|{{.State.Error}}' $ids)
+      '{{index .Config.Labels "com.docker.compose.service"}}|{{.Name}}|{{.State.Status}}|{{.State.Error}}' $ids 2>/dev/null)
   fi
   for service in $services; do
     if ! grep -qx "$service" <<<"$existing"; then
       problems+=("container of service $service is missing")
     fi
   done
+fi
+
+# The UPS monitor started a standby while we were checking (2026-12-03: its
+# "docker-compose down" removed the containers under our feet). What we found
+# is its doing, not a fault.
+if [ -e "$UPS_STANDBY_MARKER" ]; then
+  rm -f "$FAIL_FILE"
+  exit 0
 fi
 
 ################################################################################

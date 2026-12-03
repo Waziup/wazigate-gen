@@ -39,9 +39,20 @@ TimeoutStopSec=15
 # dark until somebody power-cycles it by hand.
 Environment=ON_TRIP=standby
 Environment=REMOUNT_RO=true
-# Leave standby above this voltage. Keep it well above SHUTDOWN_VOLTAGE: just
-# stopping the containers makes the pack rebound ~0.1 V.
-Environment=RESUME_VOLTAGE=6.90
+# Mains detection by the battery current (INA219 shunt voltage): charging
+# (median over 2 min >= +CHARGE_SHUNT_MV) means mains is present. Then the
+# gateway never goes into standby, whatever the voltage, and a standby ends.
+# Measured on the Waveshare UPS HAT: about -6 mV on battery, +10..13 mV while
+# charging. SHUNT_CHARGE_SIGN=-1 for a HAT that reads the other way round.
+Environment=USE_SHUNT=true
+Environment=CHARGE_SHUNT_MV=2.0
+# Without a current reading, leave standby above this voltage instead (and
+# rising). Keep it well above SHUTDOWN_VOLTAGE: just stopping the containers
+# makes the pack rebound ~0.1 V. Also required in addition to charging after
+# a standby that came within FLAP_WINDOW (s) of a resume, i.e. when the
+# charger cannot carry the full load.
+Environment=RESUME_VOLTAGE=7.40
+Environment=FLAP_WINDOW=900
 Environment=RESUME_TRIPS=3
 Environment=STANDBY_MIN_SECONDS=120
 # "containers" restarts the compose stack in place, "reboot" starts clean.
@@ -69,17 +80,24 @@ Environment=FREEZE_FALLBACK=true
 # Undo a frozen or read-only root left behind by an instance that died during
 # standby. Without this the gateway would stay wedged until someone noticed.
 Environment=STARTUP_RECOVER=true
+# log2ram keeps /var/log in RAM and saves it only daily and on a clean
+# shutdown. The standby saves it ("systemctl reload") before the root goes
+# read-only, so the logs survive the hard cut that usually ends a standby.
+# "none" disables it.
+Environment=LOG2RAM_UNIT=log2ram.service
 
-# Shut down at 6.50 V = 3.25 V per cell on a 2S pack. Above the ~3.0 V/cell
-# point where a Li-ion cell has only 2-3% capacity left and starts losing
-# cycle life, with margin for the sag the Pi load causes.
-Environment=SHUTDOWN_VOLTAGE=6.50
-# Last resort, 3.10 V/cell: shut down without waiting for trend confirmation,
+# Thresholds are for a 2S Li-ion pack; the INA219 only sees the SUM of both
+# cells. Shut down at 7.00 V = 3.50 V per cell (~10-15% left). Deliberately
+# conservative: when the cells drift apart or one loses capacity, the weak
+# cell hits the ~3.0 V protection point while the pack still reads well above
+# 6.50 V (2026-08-19: cut at 7.18 V). 7.00 V leaves ~0.5 V/cell of headroom.
+Environment=SHUTDOWN_VOLTAGE=7.00
+# Last resort, 3.40 V/cell: shut down without waiting for trend confirmation,
 # unless the pack is measurably charging.
-Environment=HARD_FLOOR_VOLTAGE=6.20
-# Below this the readings are logged as warnings rather than info. Entering
-# and leaving the band is always logged immediately.
-Environment=WARN_VOLTAGE=7.00
+Environment=HARD_FLOOR_VOLTAGE=6.80
+# Below this (3.70 V/cell) the readings are logged as warnings rather than
+# info. Entering and leaving the band is always logged immediately.
+Environment=WARN_VOLTAGE=7.40
 
 # The battery is CHECKED this often - cheap, no writes.
 Environment=CHECK_INTERVAL=10
